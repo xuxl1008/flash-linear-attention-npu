@@ -187,7 +187,7 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
 
     // P1: per-sequence chunk counts (ListInt attr #11, built by l0op from the
     // host-readable cu_seqlens). Empty/absent list keeps the uniform partition.
-    // 均衡分区仅 DAV_2201 启用（白名单式，新芯片默认不进）。
+    // 通用分区仅 DAV_2201 启用。DAV_3510 的 KDA 分区在 Process 后计算。
     tilingCtx.seqChunkCounts = nullptr;
     tilingCtx.seqCount = 0;
     const bool socSupportsBalanced =
@@ -247,6 +247,15 @@ ge::graphStatus Tiling4ChunkFwdH(gert::TilingContext *context)
     ChunkFwdHTilingProcessor processor(tilingCtx);
     uint64_t cpMinChunks = 0;
     processor.Process(plainTiling, blockDim, workspaceSize, &cpMinChunks);
+    // Opt in only for packed arch35 KDA. Keep all existing DAV_2201 behavior.
+    if (ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_3510 && useGk && useExp2 && !stateVFirst &&
+        gateDtypeToken == CHUNK_FWD_H_TPL_FP32 && resolvedStateDataType == ge::DT_FLOAT &&
+        tilingCtx.hasCuSeqlens && !storeFinalState) {
+        const auto *list = attrPtr->GetListInt(ATTR_SEQ_CHUNK_COUNTS_IDX);
+        if (list != nullptr && ShouldBalanceKda3510(tilingCtx, list->GetData(), list->GetSize())) {
+            KdaCompactBounds(tilingCtx, list->GetData(), list->GetSize(), blockDim, plainTiling);
+        }
+    }
 
     const bool cpArch22 = tilingCtx.cpEligible && plainTiling.cpSegments >= CHUNK_FWD_H_A2_CP_MIN_SEGMENTS;
     // 普通扫描仅在定长且每个 AIV 最多处理一个 head 时使用 T16。
