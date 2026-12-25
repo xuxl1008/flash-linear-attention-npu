@@ -80,6 +80,134 @@ struct ChunkFwdHTilingContext {
     bool spreadChainsAllowed = false;
 };
 
+// Restrict arch35 balancing to FP32 key-gated KDA with complete head pairs.
+// Equal-length chunks already have a cheap uniform partition.
+inline bool ShouldBalanceKda3510(const ChunkFwdHTilingContext &ctx, const int64_t *chunks, int64_t count)
+{
+    if (!ctx.hasCuSeqlens || !chunks || ctx.shapeBatchDim != 1 || ctx.seqlen <= 0 ||
+        ctx.seqlen > INT32_MAX || count < 2 || count != ctx.cuSeqlensDim0 - 1 ||
+        ctx.storeFinalState || ctx.chunkSize != CHUNK_FWD_H_CHUNK_SIZE || ctx.kNumHead != ctx.vNumHead ||
+        ctx.kHeadDim != CHUNK_FWD_H_K_DIM || ctx.vHeadDim != CHUNK_FWD_H_V_DIM ||
+        ctx.vNumHead <= 0 || ctx.vNumHead % 2 != 0 || count > CHUNK_FWD_H_MAX_SEQ_COUNTS / ctx.vNumHead ||
+        ctx.aicCoreNum == 0 || ctx.aicCoreNum > CHUNK_FWD_H_MAX_CORE_BOUNDS ||
+        count * ctx.vNumHead < 2 * static_cast<int64_t>(ctx.aicCoreNum)) {
+        return false;
+    }
+    bool varied = false;
+    for (int64_t i = 0; i < count; ++i) {
+        if (chunks[i] <= 0 || chunks[i] > ctx.seqlen) {
+            return false;
+        }
+        varied = varied || chunks[i] != chunks[0];
+    }
+    return varied;
+}
+
+// A document contributes H/2 equal-weight head pairs. Aggregate entire runs
+// in the feasibility test instead of constructing one entry per head pair.
+inline int64_t KdaSpanCount(const int64_t *chunks, int64_t count, int64_t pairs, int64_t capacity)
+{
+    int64_t spans = 1;
+    int64_t used = 0;
+    for (int64_t i = 0; i < count; ++i) {
+        const auto weight = chunks[i];
+        const auto fit = (capacity - used) / weight;
+        if (fit >= pairs) {
+            used += pairs * weight;
+        } else {
+            const auto perSpan = capacity / weight;
+            const auto extra = pairs - fit;
+            spans += 1 + (extra - 1) / perSpan;
+            used = (1 + (extra - 1) % perSpan) * weight;
+        }
+    }
+    return spans;
+}
+
+inline int64_t KdaUniformPeak(const int64_t *chunks, int64_t count, int64_t heads, int64_t cores)
+{
+    const auto width = (count * heads + cores - 1) / cores;
+    int64_t remaining = width;
+    int64_t peak = 0;
+    int64_t load = 0;
+    for (int64_t i = 0; i < count; ++i) {
+        int64_t left = heads;
+        while (left > 0) {
+            const auto take = remaining < left ? remaining : left;
+            load += chunks[i] * take;
+            left -= take;
+            remaining -= take;
+            if (remaining == 0) {
+                peak = load > peak ? load : peak;
+                remaining = width;
+                load = 0;
+            }
+        }
+    }
+    return load > peak ? load : peak;
+}
+
+// Called only for validated even-head KDA. Keep the kernel's default uniform
+// partition if even an optimal pair-aligned cut cannot reduce its peak load.
+inline void KdaCompactBounds(const ChunkFwdHTilingContext &ctx, const int64_t *chunks, int64_t count,
+                             int64_t cores, ::ChunkFwdHPlainTilingData &tiling)
+{
+    const int64_t pairs = ctx.vNumHead / 2;
+    if (cores <= 0 || cores > CHUNK_FWD_H_MAX_CORE_BOUNDS || cores > count * pairs) {
+        return;
+    }
+    int64_t largest = 0;
+    int64_t total = 0;
+    for (int64_t i = 0; i < count; ++i) {
+        total += chunks[i] * pairs;
+        largest = chunks[i] > largest ? chunks[i] : largest;
+    }
+    const int64_t peak = KdaUniformPeak(chunks, count, ctx.vNumHead, cores);
+    const int64_t mean = (total + cores - 1) / cores;
+    int64_t lo = mean > largest ? mean : largest;
+    int64_t hi = (peak - 1) / 2;
+    if (lo > hi || KdaSpanCount(chunks, count, pairs, hi) > cores) {
+        return;
+    }
+    while (lo < hi) {
+        const auto mid = lo + (hi - lo) / 2;
+        if (KdaSpanCount(chunks, count, pairs, mid) > cores) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    // Reserve one pair per remaining core. This also reproduces the explicit
+    // per-pair greedy algorithm when several optimum partitions exist.
+    int64_t core = 0;
+    int64_t cursor = 0;
+    int64_t used = 0;
+    for (int64_t i = 0; i < count; ++i) {
+        int64_t left = pairs;
+        while (left > 0) {
+            const int64_t spare = count * pairs - cursor - (cores - core - 1);
+            const int64_t fit = (lo - used) / chunks[i];
+            if (spare <= 0 || fit == 0) {
+                if (core + 1 >= cores || used == 0) {
+                    return;
+                }
+                tiling.coreTaskBounds[core++] = cursor * 2;
+                used = 0;
+                continue;
+            }
+            const auto available = left < spare ? left : spare;
+            const auto take = available < fit ? available : fit;
+            used += take * chunks[i];
+            left -= take;
+            cursor += take;
+        }
+    }
+    if (core + 1 == cores) {
+        tiling.coreTaskBounds[core] = cursor * 2;
+        tiling.coreBoundCount = cores;
+    }
+}
+
 class ChunkFwdHTilingProcessor {
 public:
     explicit ChunkFwdHTilingProcessor(const ChunkFwdHTilingContext &ctx) : ctx_(ctx) {}
